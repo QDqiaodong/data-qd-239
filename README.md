@@ -16,11 +16,125 @@
 立即由维护方移走。热包/冷包各带 `records(key, value)` 供核对。压整只搬运当时仍
 在线的记录，已淘汰的行不会进入新的在线分片。
 
+## 按票准备、按受理顺序发布
+
+慢批次可以先受理、先分块写好私有 SQLite，但可见性仍按 `begin_ingest` 的受理
+顺序提交：
+
+- `ticket = store.begin_ingest(max_rows)`：`max_rows` 必须是 `1..100_000` 的
+  精确整数（布尔值拒绝），限制该票所有成功分块的合计行数。参数非法，或同一实例
+  已有 8 张未发布/未放弃的票时抛 `ValueError`，且不占用受理队列。
+- `ticket.append(rows)`：沿用 `seal` 的口径，即键为有符号 64 位整数、值为
+  `str`。行流逐行消费，不预读成 list；空块合法。每个分块是一个原子事务：迭代、
+  校验或 SQLite 写入失败时，该块已写入的行全部回滚，之前成功的块保留，之后可
+  补交同一分块。记录/参数/行数问题抛 `ValueError`；上游迭代异常和
+  `sqlite3.Error` 保持原异常类型。
+- `ticket.finish()`：在准备阶段建好 `records(key, value)`、键索引并关闭写句柄，
+  返回私有 `Path`。空票结束抛 `ValueError`，之后仍可追加或放弃；成功结束后不能
+  再追加或重复结束。申请、追加、结束都不推进 `store.watermark`，也不进入读、导出、
+  压整或淘汰路由。
+- `ticket.publish()`：只对已 `finish()` 的票有效。若存在更早受理且仍未发布/未
+  放弃的票，抛 `IngestOrderError`；该检查不访问数据文件。没有前序阻塞但票尚未
+  准备好，或票已终结，抛 `ValueError`。
+- `ticket.abort()`：放弃仍在追加或已准备好的票，关闭句柄、删除私有临时目录并释放
+  队列位置。已发布或已放弃的票再调用任何终结/追加操作均抛 `ValueError`。
+
+受理时会按 `max_rows` 为该票预留一段全局 `rowid`/发布序号，因此后受理的 B 即使先
+写完，其行身份也不会插到 A 前面；未用满或放弃的预留序号形成允许的水位空洞。发布
+成功时水位才变成该票最后一条实收行的序号，并把正式分片加入在线清单。
+
+发布是短的目录项提交：实现用 `os.link(private, public)` 暴露已经完整构建并关闭的
+数据库，不在发布调用里 `sqlite3.connect`、读数据页、重写或复制数据文件；正式库与
+`finish()` 时的私有库逐字节一致。若公开文件创建抛出 `OSError`，路由和水位不变，
+票仍处于 prepared 状态，排除故障后可用同一张票重试。成功发布或放弃后，原私有
+`Path` 不再保证有效。
+
+只要 `store` 中还有未解决票，旧的 `store.seal(rows)` 会在调用 `iter(rows)`/消费
+输入前抛 `IngestOrderError`，不能从旁路插队；票全部发布或放弃后，`seal` 恢复原
+行为。未发布票没有公开路径，因此发布前创建的导出仍以当时水位为快照，压整和淘汰也
+看不到私有数据。
+
+下面的真实调用结果展示阻塞水位、顺序发布，以及按 A 的真实水位淘汰前后的读取/导出
+（完整可重跑场景见 `test_ingest.py`）：
+
+```python
+import sqlite3
+import tempfile
+from shards import IngestOrderError, Shards
+
+def pairs(path):
+    with sqlite3.connect(path) as db:
+        return tuple(db.execute(
+            "SELECT key, value FROM records ORDER BY rowid"
+        ))
+
+with tempfile.TemporaryDirectory() as tmp:
+    store = Shards(tmp)
+    store.seal([(12, "seed"), (7, "seed-cold")])
+    wm0 = store.watermark            # 2
+
+    a = store.begin_ingest(3)
+    b = store.begin_ingest(3)
+    a.append([(8, "A-cold")])
+    b.append([(12, "dup"), (12, "dup"), (15, "B-cold")])
+    b_private = b.finish()
+
+    print(pairs(b_private))
+    # ((12, 'dup'), (12, 'dup'), (15, 'B-cold'))
+    print(store.watermark, store.read(10, 14).rows)
+    # 2 ((12, 'seed'),)
+    try:
+        b.publish()
+    except IngestOrderError:
+        print("blocked by ticket A")  # blocked by ticket A
+
+    def failed_a_chunk():
+        yield (12, "A-ghost")         # 随整个分块回滚
+        yield ("bad-key", "bad")
+
+    try:
+        a.append(failed_a_chunk())
+    except ValueError:
+        pass
+    a.append([(12, "A-one"), (12, "A-two")])
+    a.finish()
+    part_a = a.publish()
+    wm_a = store.watermark            # 5
+    part_b = b.publish()
+    wm_b = store.watermark            # 8
+
+    print(wm0, wm_a, wm_b)            # 2 5 8
+    print(store.read(10, 14).rows)
+    # ((12, 'seed'), (12, 'A-one'), (12, 'A-two'),
+    #  (12, 'dup'), (12, 'dup'))
+
+    view = store.export(10, 14)
+    print(view.next_page(1))          # ((12, 'seed'),)
+    done = store.compact(
+        10, 14, [part_a.name, part_b.name],
+        min_retired=2, move_limit=6,
+    )
+    store.expire_through(wm_a, keep_files=1, save_rows=0)
+
+    print(store.read(10, 14).rows)
+    # ((12, 'dup'), (12, 'dup'))
+    print(store.read(15, 16).rows)
+    # ((15, 'B-cold'),)
+    # 淘汰前打开的 view 仍按顺序交付：
+    # A-one, A-two, dup, dup
+```
+
+放弃 A 后，B 的前序阻塞立即消失，不需要重传 B；若此时注入一次
+`os.link`/公开文件创建 `OSError`，B 的私有文件、水位 0 和在线读均不变，取消故障
+后重试只产生一个正式分片。新的 `seal` 会排在 B 之后；A 已预留但未使用的序号是合法
+空洞。
+
 ## 水位、固定视图与滚动保留
 
-`store.watermark` 初始为 0；每次成功的非空封存后变为该批最后一行的正整数发布
-序号。空批、失败封存、压整和淘汰都不推进水位，序号严格递增（允许空洞）。每条
-记录即使键值完全相同也有各自的顺序身份。
+`store.watermark` 初始为 0；每次成功的非空 `seal` 或票据 `publish` 后变为该批
+最后一行的正整数发布序号。空批、失败封存/分块、`finish`、放弃、压整和淘汰都不推进
+水位，序号严格递增（允许空洞，票据会按 `max_rows` 预留区间）。每条记录即使键值完全
+相同也有各自的顺序身份。
 
 `store.export(start, stop)` 在同一实例上返回可逐页交付的固定视图，区间口径与
 `read` 一致。创建时只确定视图边界（当时水位与区间），不读取、复制或缓存任何
@@ -107,8 +221,10 @@ SQLite 数据文件错误失败，不回退主文件。
 
 
 Python 3.9+，标准库。需要支持同目录硬链接的本地文件系统；调用方提供可信、独占、
-初始为空的目录，不得修改已封存分片。仅支持单进程顺序使用和本次运行内的清单；
-不自动发现历史文件、不重开清单、不做并发发布或掉电恢复。
+初始为空的目录，不得修改已封存分片或票据私有文件。仅支持单进程、单目录所有者和
+本次运行内的清单/票队列；不要让第二个 `Shards` 实例同时充当同一目录的所有者，
+不自动发现历史文件或票据、不重开清单、不做并发发布或掉电恢复。私有准备票不提供
+物理接管；已发布分片仍适用上文的单文件恢复窗口。
 键及查询端点为有符号 64 位整数；查询上界另允许最大键加一，以包含最大键。
 
 ```sh

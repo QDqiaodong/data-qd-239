@@ -10,6 +10,7 @@ import sqlite3
 import stat
 from tempfile import TemporaryDirectory
 import tempfile
+import weakref
 
 
 _MAX = (1 << 63) - 1
@@ -20,6 +21,8 @@ _CHUNK = 2048
 _COPY_CHUNK = 1024 * 1024
 _MAX_PAGE = 1024
 _MAX_RECOVERY_MEMBERS = 8
+_MAX_ACTIVE_TICKETS = 8
+_MAX_INGEST_ROWS = 100_000
 
 _HOLD_DIR = ".hold"
 _REPLAY_DIR = ".replay"
@@ -253,6 +256,10 @@ class Scan:
 
 class CompactionBudgetError(Exception):
     """No allocation satisfies both the retirement and move budgets."""
+
+
+class IngestOrderError(Exception):
+    """An earlier accepted ingest ticket has not been published or aborted."""
 
 
 class ReplayCapacityError(Exception):
@@ -516,6 +523,222 @@ class _Export:
         return self._position
 
 
+class IngestTicket:
+    """An accepted batch whose preparation and visibility commit are separate."""
+
+    def __init__(self, store, max_rows, order_lo):
+        self._store = store
+        self._max_rows = max_rows
+        self._order_lo = order_lo
+        self._row_count = 0
+        # open -> ready -> published/aborted.  A failed finish stays open.
+        self._state = "open"
+        self._private_dir = None
+        self._finalizer = None
+        self._path = None
+        self._db = None
+        self._low = None
+        self._high = None
+        self._last_order = None
+        self._public_path = None
+
+    def _ensure_db(self):
+        if self._db is not None:
+            return self._db
+        private_dir = tempfile.mkdtemp(
+            prefix=".ingest-", dir=self._store._directory
+        )
+        path = Path(private_dir) / "ingest.sqlite"
+        db = None
+        try:
+            db = sqlite3.connect(path)
+            _create_records(db)
+            db.commit()
+        except BaseException:
+            if db is not None:
+                db.close()
+            shutil.rmtree(private_dir, ignore_errors=True)
+            raise
+        self._private_dir = Path(private_dir)
+        # Published tickets may retain the extra private hard link while the
+        # caller still holds the ticket; this finalizer reclaims it once the
+        # ticket object is gone.  abort() removes it deterministically.
+        self._finalizer = weakref.finalize(
+            self, shutil.rmtree, private_dir, ignore_errors=True
+        )
+        self._path = path
+        self._db = db
+        return db
+
+    def _require_mutable(self):
+        if self._state == "published":
+            raise ValueError("ingest ticket has already been published")
+        if self._state == "aborted":
+            raise ValueError("ingest ticket has already been aborted")
+        if self._state == "ready":
+            raise ValueError("ingest ticket has already been finished")
+
+    def append(self, rows):
+        """Append one streaming chunk, atomically for that whole chunk."""
+        self._require_mutable()
+        try:
+            iterator = iter(rows)
+        except TypeError as exc:
+            raise ValueError("rows must be an iterable of (key, value) pairs") from exc
+
+        db = self._ensure_db()
+        added = 0
+        try:
+            while True:
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    break
+
+                # Consume the offending extra row before rejecting the chunk;
+                # no insert for it is attempted.
+                if self._row_count + added >= self._max_rows:
+                    raise ValueError(
+                        f"ingest ticket accepts at most {self._max_rows} rows"
+                    )
+
+                try:
+                    key, value = item
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        "record must be a (key, value) pair"
+                    ) from exc
+
+                if type(value) is not str:
+                    raise ValueError("record value must be text")
+                key = _key(key)
+                order = self._order_lo + self._row_count + added
+                db.execute(_INSERT, (order, key, value))
+                added += 1
+
+            db.commit()
+        except BaseException:
+            # Every successful earlier chunk was committed.  Roll back only
+            # inserts from this failed append() call.
+            db.rollback()
+            raise
+
+        self._row_count += added
+
+    def finish(self):
+        """Build indexes, close the writer, and return the private database."""
+        self._require_mutable()
+        if self._row_count == 0:
+            raise ValueError("cannot finish an empty ingest ticket")
+
+        db = self._db
+        try:
+            low, high = db.execute(
+                "SELECT min(key), max(key) FROM records"
+            ).fetchone()
+            db.execute("CREATE INDEX records_key ON records(key)")
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+
+        db.close()
+        self._db = None
+        self._low = low
+        self._high = high
+        self._last_order = self._order_lo + self._row_count - 1
+        self._state = "ready"
+        return self._path
+
+    def _preceding_blocker(self):
+        tickets = self._store._tickets
+        try:
+            index = tickets.index(self)
+        except ValueError:
+            # Terminal tickets are rejected before this is consulted.
+            return None
+        return tickets[0] if index else None
+
+    def publish(self):
+        """Atomically expose a finished ticket in acceptance order."""
+        if self._state == "published":
+            raise ValueError("ingest ticket has already been published")
+        if self._state == "aborted":
+            raise ValueError("ingest ticket has already been aborted")
+
+        blocker = self._preceding_blocker()
+        if blocker is not None:
+            raise IngestOrderError(
+                "an earlier ingest ticket must be published or aborted first"
+            )
+        if self._state != "ready":
+            raise ValueError("ingest ticket must be finished before publishing")
+
+        store = self._store
+        name = store._fresh_name("part")
+        target = store._directory / name
+        # A directory-entry commit only: os.link creates the public name for
+        # the already fully built and closed private database.  This must not
+        # open SQLite, inspect pages, rewrite, or copy table data.
+        try:
+            store._publish(self._path, target)
+        except BaseException:
+            # A failed creation normally leaves no target.  If a fault wrapper
+            # created the name before reporting failure, roll that entry back
+            # so there is no unrouted/partial public shard.
+            try:
+                target.unlink()
+            except OSError:
+                # Preserve the original creation error for the caller.
+                pass
+            raise
+
+        shard = _Shard(
+            target, ((self._low, self._high),), store._boundary,
+            self._order_lo, self._last_order,
+        )
+        store._names.add(name)
+        store._manifest.append(shard)
+        store._watermark = self._last_order
+        store._marks.add(self._last_order)
+        store._tickets.remove(self)
+        self._state = "published"
+        self._public_path = target
+        # Keep the private Path readable while the caller still holds this
+        # ticket.  It is an extra hard link to the public inode and is reclaimed
+        # by the ticket finalizer; the contract gives no guarantee after this
+        # terminal transition.
+        return target
+
+    def abort(self):
+        """Discard this ticket's private data and queue position."""
+        if self._state == "published":
+            raise ValueError("ingest ticket has already been published")
+        if self._state == "aborted":
+            raise ValueError("ingest ticket has already been aborted")
+
+        try:
+            if self._db is not None:
+                self._db.close()
+        finally:
+            self._db = None
+            try:
+                if self._private_dir is not None:
+                    shutil.rmtree(self._private_dir)
+            finally:
+                self._path = None
+                self._private_dir = None
+                finalizer = self._finalizer
+                self._finalizer = None
+                if finalizer is not None:
+                    finalizer.detach()
+                try:
+                    self._store._tickets.remove(self)
+                except ValueError:
+                    pass
+                self._state = "aborted"
+
+
 class Shards:
     """One owner of immutable shards in a trusted local directory."""
 
@@ -524,9 +747,14 @@ class Shards:
         self._manifest = []
         self._names = set()
         self._generation = 0
+        # Accepted tickets that have not yet been published or aborted, in
+        # acceptance order.
+        self._tickets = []
         # Global logical order of every published record: publication batch
-        # order, then insertion order inside a batch.  Compaction copies this
-        # row identity, so any regrouping keeps the original read order.
+        # order, then insertion order inside a batch.  Ticket acceptance
+        # reserves each ticket's max_rows-sized interval so a slow earlier
+        # ticket cannot receive row ids below a fast later ticket.  Compaction
+        # copies this row identity, so any regrouping keeps the original order.
         self._next_order = 1
         self._watermark = 0
         # Every watermark a successful non-empty seal has ever reached.
@@ -558,8 +786,33 @@ class Shards:
         """Expose a fully written staging file under its final name."""
         os.link(staged, target)
 
+    def begin_ingest(self, max_rows):
+        """Accept a new ordered batch and reserve its publication-order span."""
+        if type(max_rows) is not int or not 1 <= max_rows <= _MAX_INGEST_ROWS:
+            raise ValueError(
+                "max_rows must be an integer in "
+                f"1..{_MAX_INGEST_ROWS}"
+            )
+        if len(self._tickets) >= _MAX_ACTIVE_TICKETS:
+            raise ValueError(
+                f"at most {_MAX_ACTIVE_TICKETS} ingest tickets may be open"
+            )
+
+        order_lo = self._next_order
+        # Reserve the worst-case span now.  Actual watermarks use the last
+        # accepted row, leaving explicit legal holes for unused capacity.
+        self._next_order += max_rows
+        ticket = IngestTicket(self, max_rows, order_lo)
+        self._tickets.append(ticket)
+        return ticket
+
     def seal(self, rows):
         """Consume (key, text) rows once, and publish their exact key range."""
+        if self._tickets:
+            raise IngestOrderError(
+                "an unresolved ingest ticket must be published or aborted "
+                "before direct sealing"
+            )
         with TemporaryDirectory(dir=self._directory, prefix=".part-") as tmp:
             staged = Path(tmp) / "part.sqlite"
             first_order = self._next_order
@@ -704,12 +957,8 @@ class Shards:
         result = []
         for path in order:
             bands, params, low, high, band_layout = grouped[path]
-            sql = (
-                "SELECT rowid, key, value FROM records WHERE "
-                + "(" + " OR ".join(f"({b})" for b in bands) + ")"
-                + " ORDER BY rowid"
-            )
-            result.append((path, sql, params, low, high, band_layout))
+            result.append((path, tuple(bands), tuple(params),
+                           low, high, tuple(band_layout)))
         return result
 
     def _page_export(self, view, limit):
@@ -727,7 +976,7 @@ class Shards:
         ]
         by_key = {}
         key_order = []
-        for path, sql, params, low, high, band_layout in sources:
+        for path, bands, params, low, high, band_layout in sources:
             target = Path(path)
             if not target.exists():
                 band_lo, band_hi = max(low, view._position), high
@@ -741,19 +990,49 @@ class Shards:
                 continue
             key = view._identity(path)
             view._key_of_path[target] = key
-            if key not in by_key:
-                by_key[key] = (path, sql, params, low, high, band_layout)
+            merged = by_key.get(key)
+            if merged is None:
+                by_key[key] = {
+                    "path": path,
+                    "bands": list(bands),
+                    "params": list(params),
+                    "low": low,
+                    "high": high,
+                    "band_layout": list(band_layout),
+                }
                 key_order.append(key)
-        view._prune_sources({Path(by_key[k][0]) for k in key_order})
+            else:
+                # A public mixed bag and its retention hard link are the same
+                # physical source.  Combine their order bands into one SQL
+                # statement rather than letting one route hide the other.
+                parameter_offset = len(merged["params"])
+                merged["bands"].extend(bands)
+                merged["params"].extend(params)
+                merged["band_layout"].extend(
+                    index + parameter_offset for index in band_layout
+                )
+                merged["low"] = min(merged["low"], low)
+                merged["high"] = max(merged["high"], high)
+        view._prune_sources({Path(by_key[k]["path"]) for k in key_order})
         # Rows fetched from each physical file during this page.  Initial batch
         # plus every refill never exceeds the page size, so per-file merge
         # staging stays bounded by one page and no unread segment is buffered.
         fetched_this_page = {key: 0 for key in key_order}
 
         def pull(key):
-            path, sql, params, low, high, band_layout = by_key[key]
+            source = by_key[key]
+            path = source["path"]
+            predicate = "(" + " OR ".join(
+                f"({band})" for band in source["bands"]
+            ) + ")"
+            sql = (
+                "SELECT rowid, key, value FROM records WHERE "
+                + predicate
+                + " ORDER BY rowid"
+            )
             cursor = view._get_cursor(
-                path, sql, params, low, high, band_layout
+                path, sql, source["params"], source["low"],
+                source["high"], source["band_layout"],
             )
             try:
                 rows = cursor.fetchmany(limit - fetched_this_page[key])
