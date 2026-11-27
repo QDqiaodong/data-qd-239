@@ -1,11 +1,15 @@
 """Write sealed SQLite shards, page out fixed views, and age out old batches."""
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import hashlib
 import heapq
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import stat
 from tempfile import TemporaryDirectory
+import tempfile
 
 
 _MAX = (1 << 63) - 1
@@ -13,7 +17,9 @@ _MIN = -(1 << 63)
 _MAX_STOP = _MAX + 1
 _MAX_MOVE = 1_000_000
 _CHUNK = 2048
+_COPY_CHUNK = 1024 * 1024
 _MAX_PAGE = 1024
+_MAX_RECOVERY_MEMBERS = 8
 
 _HOLD_DIR = ".hold"
 _REPLAY_DIR = ".replay"
@@ -253,6 +259,14 @@ class ReplayCapacityError(Exception):
     """The retention quotas cannot cover rows an open export still needs."""
 
 
+class RecoveryCapacityError(Exception):
+    """The recovery byte budget cannot hold the required material."""
+
+
+class RecoveryDataError(Exception):
+    """Recovery input is unreadable, inconsistent, or could not be prepared."""
+
+
 @dataclass(frozen=True)
 class Compaction:
     hot: str
@@ -266,6 +280,33 @@ class ExpireResult:
     retired: tuple
     held: tuple
     saved_rows: int
+
+
+@dataclass(frozen=True)
+class _RecoveryMember:
+    name: str
+    original_path: Path
+    service_path: Path
+    size: int
+    digest: str
+
+
+class _RecoveryWindow:
+    """An explicitly armed set of fixed physical shard identities."""
+
+    def __init__(self, directory, reserve_bytes, members):
+        self.directory = directory
+        self.reserve_bytes = reserve_bytes
+        self.members = members
+        self.target = None
+        # The direct-copy scheme creates no additional takeover file, but keep
+        # the accounting fields explicit for the public quota semantics.
+        self.scratch_limit = 0
+        self.scratch_used = 0
+        self.extra_paths = ()
+
+    def member(self, name):
+        return self.members[name]
 
 
 @dataclass(frozen=True)
@@ -437,6 +478,16 @@ class _Export:
         self._sql.clear()
         self._key_of_path.clear()
 
+    def _reset_sources_to_position(self):
+        """Close all physical cursors without rewinding delivered position.
+
+        A route switch or an uncommitted failed page must not retain a cursor
+        or fetched watermark for an old/damaged inode.  The next statement is
+        opened with ``rowid > _position``, so delivered rows are not replayed
+        and rows fetched but not committed by a failed page are not skipped.
+        """
+        self._close_all()
+
     def next_page(self, limit):
         if self._closed:
             raise ValueError("export is closed")
@@ -444,7 +495,15 @@ class _Export:
             raise ValueError(f"limit must be an integer in 1..{_MAX_PAGE}")
         if self._done:
             return ()
-        return self._store._page_export(self, limit)
+        try:
+            return self._store._page_export(self, limit)
+        except BaseException:
+            # A failed page commits no position.  Discard fetched watermarks
+            # and cursors so retry resumes strictly after the last delivered
+            # order rather than skipping rows popped into the discarded page.
+            if not self._closed:
+                self._reset_sources_to_position()
+            raise
 
     def close(self):
         if self._closed:
@@ -479,6 +538,8 @@ class Shards:
         self._ret_next_id = 1
         # Hard links may back several band entries of one active file.
         self._hold_refs = {}
+        # At most one explicitly armed single-file recovery window per owner.
+        self._recovery = None
 
     # -- publishing ---------------------------------------------------------
     def _fresh_name(self, kind):
@@ -793,6 +854,317 @@ class Shards:
         except OSError:
             pass
 
+    # -- single-file recovery windows --------------------------------------
+    @staticmethod
+    def _plain_member_name(name):
+        if (type(name) is not str or not name or "\x00" in name
+                or name != os.path.basename(name) or name in (".", "..")):
+            raise ValueError("member must be a plain file name in this directory")
+        return name
+
+    def _resolve_recovery_dir(self, recovery_dir):
+        if not isinstance(recovery_dir, (str, os.PathLike)):
+            raise ValueError("recovery_dir must be an existing empty directory")
+        try:
+            root = Path(recovery_dir).resolve()
+        except (OSError, ValueError) as exc:
+            raise ValueError("recovery_dir path is invalid") from exc
+        if not root.is_dir():
+            raise ValueError("recovery_dir must be an existing directory")
+        try:
+            entries = list(root.iterdir())
+        except OSError as exc:
+            raise RecoveryDataError("recovery_dir is not readable") from exc
+        if entries:
+            raise ValueError("recovery_dir must be empty")
+        try:
+            root.relative_to(self._directory)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("recovery_dir must not be inside the main directory")
+        try:
+            self._directory.relative_to(root)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("the main directory must not be inside recovery_dir")
+        return root
+
+    @staticmethod
+    def _hash_file_identity(path):
+        """Return ``(logical_length, sha256)`` without loading the whole file."""
+        digest = hashlib.sha256()
+        length = 0
+        with open(path, "rb") as source:
+            while True:
+                chunk = source.read(_COPY_CHUNK)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                length += len(chunk)
+        return length, digest.hexdigest()
+
+    def _verify_recovery_identity(self, path, size, digest):
+        try:
+            actual_size, actual_digest = self._hash_file_identity(path)
+        except Exception as exc:
+            if isinstance(exc, RecoveryDataError):
+                raise
+            raise RecoveryDataError(
+                f"recovery input {Path(path).name!r} is unreadable"
+            ) from exc
+        if actual_size != size or actual_digest != digest:
+            raise RecoveryDataError(
+                f"recovery input {Path(path).name!r} failed byte-identity check"
+            )
+
+    @staticmethod
+    def _cleanup_recovery_dir(root):
+        try:
+            children = list(Path(root).iterdir())
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise RecoveryDataError("recovery directory cleanup failed") from exc
+        for child in children:
+            try:
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise RecoveryDataError(
+                    f"could not remove recovery preparation file {child.name!r}"
+                ) from exc
+
+    def _arm_copy_member(self, shard, size, root, reserve_bytes, already_bytes):
+        source = shard.path
+        final_path = root / shard.name
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{shard.name}.", suffix=".tmp", dir=root
+        )
+        temporary_path = Path(temporary_name)
+        produced = [temporary_path]
+        try:
+            digest = hashlib.sha256()
+            written = 0
+            try:
+                with os.fdopen(fd, "r+b") as target:
+                    with open(source, "rb") as original:
+                        while True:
+                            chunk = original.read(_COPY_CHUNK)
+                            if not chunk:
+                                break
+                            target.write(chunk)
+                            digest.update(chunk)
+                            written += len(chunk)
+                            # The current temporary file is the only extra
+                            # data file, so this bounds its logical bytes too.
+                            if already_bytes + written > reserve_bytes:
+                                raise RecoveryCapacityError(
+                                    "reserve_bytes is smaller than the total "
+                                    "byte length of armed member files"
+                                )
+                    target.flush()
+            except RecoveryCapacityError:
+                raise
+            except OSError as exc:
+                raise RecoveryDataError(
+                    f"could not copy recovery member {shard.name!r}"
+                ) from exc
+
+            if written != size:
+                raise RecoveryDataError(
+                    f"recovery member {shard.name!r} changed length during arming"
+                )
+            try:
+                staged_size, staged_digest = self._hash_file_identity(temporary_path)
+            except OSError as exc:
+                raise RecoveryDataError(
+                    f"recovery copy of {shard.name!r} is unreadable"
+                ) from exc
+            if staged_size != size or staged_digest != digest.hexdigest():
+                raise RecoveryDataError(
+                    f"recovery copy of {shard.name!r} failed verification"
+                )
+            try:
+                source_stat = os.stat(source)
+                staged_stat = temporary_path.stat()
+            except OSError as exc:
+                raise RecoveryDataError(
+                    f"could not verify recovery entity for {shard.name!r}"
+                ) from exc
+            if (source_stat.st_dev, source_stat.st_ino) == (
+                staged_stat.st_dev, staged_stat.st_ino
+            ):
+                raise RecoveryDataError(
+                    "recovery material must not be a hard link to the original"
+                )
+            try:
+                os.replace(temporary_path, final_path)
+            except OSError as exc:
+                raise RecoveryDataError(
+                    f"could not publish recovery member {shard.name!r}"
+                ) from exc
+            produced.append(final_path)
+            return _RecoveryMember(
+                name=shard.name,
+                original_path=source,
+                service_path=final_path,
+                size=size,
+                digest=digest.hexdigest(),
+            )
+        except BaseException:
+            for path in produced:
+                self._unlink(path)
+            raise
+
+    def arm_recovery(self, names, recovery_dir, *, reserve_bytes):
+        """Create independent byte-identical recovery copies for 2..8 shards."""
+        if self._recovery is not None:
+            raise ValueError("this Shards instance already has a recovery window")
+        reserve_bytes = _nonneg_int(reserve_bytes, "reserve_bytes")
+        root = self._resolve_recovery_dir(recovery_dir)
+        names = _source_names(names)
+        if not 2 <= len(names) <= _MAX_RECOVERY_MEMBERS:
+            raise ValueError(
+                "recovery window requires between 2 and 8 distinct active files"
+            )
+
+        active = {shard.name: shard for shard in self._manifest}
+        selected = []
+        for name in names:
+            shard = active.get(name)
+            if shard is None:
+                raise ValueError(f"unknown active recovery member: {name!r}")
+            selected.append(shard)
+
+        sized = []
+        total = 0
+        for shard in selected:
+            try:
+                st = os.stat(shard.path)
+            except OSError as exc:
+                raise RecoveryDataError(
+                    f"active member {shard.name!r} is unreadable"
+                ) from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise RecoveryDataError(
+                    f"active member {shard.name!r} is not a regular file"
+                )
+            sized.append((shard, st.st_size))
+            total += st.st_size
+        if total > reserve_bytes:
+            raise RecoveryCapacityError(
+                f"recovery material needs {total} logical byte(s), but "
+                f"reserve_bytes={reserve_bytes}"
+            )
+
+        members = {}
+        copied_bytes = 0
+        try:
+            for shard, size in sized:
+                member = self._arm_copy_member(
+                    shard, size, root, reserve_bytes, copied_bytes
+                )
+                members[member.name] = member
+                copied_bytes += size
+        except BaseException as exc:
+            # The directory was verified empty and this call created every
+            # entry currently in it, so clear the incomplete preparation.
+            self._cleanup_recovery_dir(root)
+            if isinstance(exc, (RecoveryCapacityError, RecoveryDataError)):
+                raise
+            if isinstance(exc, Exception):
+                raise RecoveryDataError("recovery preparation failed") from exc
+            raise
+
+        self._recovery = _RecoveryWindow(root, reserve_bytes, members)
+
+    def _route_to_recovery_path(self, name, path):
+        self._manifest = [
+            replace(shard, path=path) if shard.name == name else shard
+            for shard in self._manifest
+        ]
+        # Existing pages must reopen through the new physical path while
+        # retaining their committed view position.
+        for view in list(self._exports):
+            if not view._closed:
+                view._reset_sources_to_position()
+
+    def takeover(self, name, *, scratch_bytes):
+        """Serve one armed member from its independent recovery copy."""
+        scratch_bytes = _nonneg_int(scratch_bytes, "scratch_bytes")
+        window = self._recovery
+        if window is None:
+            raise ValueError("recovery window is not armed")
+        if window.target is not None:
+            raise ValueError("a recovery takeover is already active")
+        self._plain_member_name(name)
+        member = window.members.get(name)
+        if member is None:
+            raise ValueError(f"unknown armed recovery member: {name!r}")
+
+        # The direct-copy scheme uses the resident, already-billed copy as the
+        # service file.  It therefore needs zero additional scratch bytes.
+        if scratch_bytes < window.scratch_used:
+            raise RecoveryCapacityError("scratch_bytes is smaller than needed space")
+        self._verify_recovery_identity(
+            member.service_path, member.size, member.digest
+        )
+        try:
+            service_stat = member.service_path.stat()
+        except Exception as exc:
+            raise RecoveryDataError("recovery service file is unavailable") from exc
+        try:
+            original_stat = member.original_path.stat()
+        except OSError:
+            # The original may already be missing; takeover must not need it.
+            original_stat = None
+        if original_stat is not None and (
+            original_stat.st_dev, original_stat.st_ino
+        ) == (service_stat.st_dev, service_stat.st_ino):
+            raise RecoveryDataError(
+                "recovery service file must not share the original file entity"
+            )
+
+        self._route_to_recovery_path(name, member.service_path)
+        window.target = name
+        window.scratch_limit = scratch_bytes
+        window.scratch_used = 0
+        return member.service_path.resolve()
+
+    def failback(self):
+        """Return the sole taken-over member to an exactly identical original."""
+        window = self._recovery
+        if window is None or window.target is None:
+            raise ValueError("no recovery takeover is active")
+        member = window.member(window.target)
+        self._verify_recovery_identity(
+            member.original_path, member.size, member.digest
+        )
+
+        self._route_to_recovery_path(member.name, member.original_path)
+        for path in window.extra_paths:
+            self._unlink(path)
+        window.extra_paths = ()
+        window.scratch_used = 0
+        window.scratch_limit = 0
+        window.target = None
+
+    def disarm_recovery(self):
+        """Remove all window-produced material and leave the main route intact."""
+        window = self._recovery
+        if window is None:
+            raise ValueError("recovery window is not armed")
+        if window.target is not None:
+            raise ValueError("cannot disarm while a recovery takeover is active")
+        self._cleanup_recovery_dir(window.directory)
+        self._recovery = None
+
     # -- compaction ---------------------------------------------------------
     def compact(self, start, stop, sources, *, min_retired, move_limit):
         """Consolidate the live in-band rows of ``sources`` into a hot bag."""
@@ -803,6 +1175,12 @@ class Shards:
         names = _source_names(sources)
         min_retired = _count(min_retired, 0, len(names), "min_retired")
         move_limit = _count(move_limit, 0, _MAX_MOVE, "move_limit")
+        if self._recovery is not None and any(
+            name in self._recovery.members for name in names
+        ):
+            raise ValueError(
+                "compaction includes a file fixed by an armed recovery window"
+            )
 
         active = {}
         for shard in self._manifest:
@@ -991,6 +1369,10 @@ class Shards:
         if cutoff <= self._boundary:
             # Idempotent monotonic boundary: nothing to do, quotas irrelevant.
             return ExpireResult((), (), 0)
+        if self._recovery is not None:
+            raise ValueError(
+                "cannot advance expiration while a recovery window is armed"
+            )
 
         old_boundary = self._boundary
         plan = self._plan_expiration(cutoff)
