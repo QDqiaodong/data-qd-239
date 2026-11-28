@@ -23,6 +23,7 @@ _MAX_PAGE = 1024
 _MAX_RECOVERY_MEMBERS = 8
 _MAX_ACTIVE_TICKETS = 8
 _MAX_INGEST_ROWS = 100_000
+_MAX_ACTIVE_GUARDS = 32
 
 _HOLD_DIR = ".hold"
 _REPLAY_DIR = ".replay"
@@ -272,6 +273,80 @@ class RecoveryCapacityError(Exception):
 
 class RecoveryDataError(Exception):
     """Recovery input is unreadable, inconsistent, or could not be prepared."""
+
+
+class StaleRange(Exception):
+    """A guarded range computation can no longer be activated.
+
+    The online row set intersecting the guarded range changed after the
+    guarded read succeeded, so the caller's derived result is stale.
+    """
+
+
+class GuardWriteConflict(Exception):
+    """Reserved conflict signal for a write that yields to a guarded range.
+
+    This implementation is writer-wins, so it never raises this type; it is
+    exported so downstream code (and tests) can distinguish the conflict
+    contract.  If a different policy makes a write yield, that write call
+    must raise this type with no online change.
+    """
+
+
+class _RangeGuard:
+    """A lightweight exact-key-range protection token.
+
+    It deliberately stores only the half-open range and a validity bit: no
+    connection is kept open, no row values are retained and no shard is
+    copied.  Validation during ``commit`` is therefore a pure in-memory
+    check.
+    """
+
+    def __init__(self, store, start, stop):
+        self._store = store
+        self._start = start
+        self._stop = stop
+        # A zero-width range can never intersect a real key change.
+        self._active = start < stop
+        self._valid = True
+        self._ended = False
+
+    def _contains(self, key):
+        return (
+            self._active
+            and self._valid
+            and self._start <= key < self._stop
+        )
+
+    def _invalidate(self):
+        self._valid = False
+
+    def _end(self):
+        if self._ended:
+            return
+        self._ended = True
+        self._store._remove_guard(self)
+
+    def commit(self, activate):
+        """Atomically validate the input and, if fresh, invoke ``activate``."""
+        if self._ended:
+            raise ValueError("range guard has already ended")
+        if not callable(activate):
+            raise ValueError("activate must be a callable")
+        # Every valid commit attempt is terminal: success, staleness and a
+        # callback failure all end this guard.  Validation is purely in
+        # memory (no SQLite open, no data-file read), and happens in the same
+        # synchronous step as the callback invocation.
+        self._end()
+        if not self._valid:
+            raise StaleRange(
+                "the online rows in the guarded range changed"
+            )
+        return activate()
+
+    def close(self):
+        """Abandon this guard.  Idempotent; later commits raise ValueError."""
+        self._end()
 
 
 @dataclass(frozen=True)
@@ -531,6 +606,10 @@ class IngestTicket:
         self._max_rows = max_rows
         self._order_lo = order_lo
         self._row_count = 0
+        # Exact keys committed to this ticket, remembered purely in Python so
+        # publish can decide guard conflicts without opening SQLite or reading
+        # a data page.  Bounded by max_rows.
+        self._keys = set()
         # open -> ready -> published/aborted.  A failed finish stays open.
         self._state = "open"
         self._private_dir = None
@@ -588,6 +667,7 @@ class IngestTicket:
 
         db = self._ensure_db()
         added = 0
+        keys_seen = set()
         try:
             while True:
                 try:
@@ -615,6 +695,7 @@ class IngestTicket:
                 order = self._order_lo + self._row_count + added
                 db.execute(_INSERT, (order, key, value))
                 added += 1
+                keys_seen.add(key)
 
             db.commit()
         except BaseException:
@@ -624,6 +705,7 @@ class IngestTicket:
             raise
 
         self._row_count += added
+        self._keys.update(keys_seen)
 
     def finish(self):
         """Build indexes, close the writer, and return the private database."""
@@ -704,6 +786,10 @@ class IngestTicket:
         store._tickets.remove(self)
         self._state = "published"
         self._public_path = target
+        # Only after the short directory-entry commit succeeds do intersecting
+        # guards become stale.  Keys were recorded during append, so this
+        # check opens no SQLite and reads no data page.
+        store._invalidate_guards_for_keys(self._keys)
         # Keep the private Path readable while the caller still holds this
         # ticket.  It is an extra hard link to the public inode and is reclaimed
         # by the ticket finalizer; the contract gives no guarantee after this
@@ -768,6 +854,9 @@ class Shards:
         self._hold_refs = {}
         # At most one explicitly armed single-file recovery window per owner.
         self._recovery = None
+        # Active range guards.  They carry no row values, connections or file
+        # copies; only their exact key range and validity are tracked.
+        self._guards = set()
 
     # -- publishing ---------------------------------------------------------
     def _fresh_name(self, kind):
@@ -816,6 +905,7 @@ class Shards:
         with TemporaryDirectory(dir=self._directory, prefix=".part-") as tmp:
             staged = Path(tmp) / "part.sqlite"
             first_order = self._next_order
+            staged_keys = set()
             with closing(sqlite3.connect(staged)) as db, db:
                 _create_records(db)
                 for key, value in rows:
@@ -825,6 +915,8 @@ class Shards:
                     order = self._next_order
                     self._next_order += 1
                     db.execute(_INSERT, (order, key, value))
+                    if self._any_guard_contains(key):
+                        staged_keys.add(key)
                 low, high = db.execute("SELECT min(key), max(key) FROM records").fetchone()
                 db.execute("CREATE INDEX records_key ON records(key)")
             if low is None:
@@ -841,12 +933,98 @@ class Shards:
             # Only a successful non-empty seal advances the watermark.
             self._watermark = last_order
             self._marks.add(last_order)
+            # A successful public write wins: any guard whose range contains a
+            # newly online key becomes stale and can no longer activate.
+            self._invalidate_guards_for_keys(staged_keys)
             return target
 
     @property
     def watermark(self):
         """Publication order of the last row of the latest sealed batch."""
         return self._watermark
+
+    # -- guarded range computation -----------------------------------------
+    def _remove_guard(self, guard):
+        self._guards.discard(guard)
+
+    def guarded_read(self, start, stop):
+        """Read a range and protect its result until commit/close.
+
+        Returns ``(scan, guard)`` where ``scan`` is exactly what
+        ``read(start, stop)`` would return at the same moment.  The guard
+        carries only the exact half-open range and a validity bit; a failed
+        read registers nothing.
+        """
+        _key(start)
+        _stop(stop)
+        if start > stop:
+            raise ValueError("range is reversed")
+        if len(self._guards) >= _MAX_ACTIVE_GUARDS:
+            raise ValueError(
+                f"at most {_MAX_ACTIVE_GUARDS} range guards may be open"
+            )
+        scan = self.read(start, stop)
+        guard = _RangeGuard(self, start, stop)
+        self._guards.add(guard)
+        return scan, guard
+
+    # -- guard invalidation on real online changes -------------------------
+    def _any_guard_contains(self, key):
+        return any(guard._contains(key) for guard in self._guards)
+
+    def _invalidate_guards_for_keys(self, keys):
+        """Invalidate guards covering any key actually added/removed online.
+
+        Only exact record keys are passed in; a shard envelope or file name
+        must never invalidate a guard on its own.
+        """
+        if not keys or not self._guards:
+            return
+        for guard in list(self._guards):
+            if any(guard._contains(key) for key in keys):
+                guard._invalidate()
+
+    def _expired_guard_keys(self, cutoff):
+        """Exact keys an advancing expiration removes from the online set.
+
+        Only keys inside some active guard are collected, so the scan stays
+        proportional to the protected ranges rather than the whole database.
+        This runs before any mutation; the caller invalidates guards only once
+        the expiration has actually committed.
+        """
+        if not self._guards:
+            return ()
+        spans = []
+        for guard in self._guards:
+            if not guard._active or not guard._valid:
+                continue
+            high = min(guard._stop - 1, _MAX)
+            if guard._start <= high:
+                spans.append((guard._start, high))
+        spans = _merge(spans)
+        if not spans:
+            return ()
+        keys = set()
+        for shard in self._manifest:
+            if shard.hi <= self._boundary or shard.lo > cutoff:
+                continue
+            selected = []
+            for low, high in spans:
+                selected.extend(_clip(shard.live, low, high + 1))
+            if not selected:
+                continue
+            floor = max(self._boundary, shard.floor)
+            fragment, parameters = _where(_merge(selected), floor)
+            sql = (
+                "SELECT DISTINCT key FROM records WHERE "
+                + fragment
+                + " AND (rowid <= ?)"
+            )
+            with closing(_connect_ro(shard.path)) as db:
+                keys.update(
+                    row[0] for row in db.execute(sql, parameters + [cutoff])
+                )
+        return keys
 
     # -- reads --------------------------------------------------------------
     def read(self, start, stop):
@@ -1655,6 +1833,10 @@ class Shards:
 
         old_boundary = self._boundary
         plan = self._plan_expiration(cutoff)
+        # Exact keys the advancing boundary would remove from the online set.
+        # This is read before any mutation; guards are invalidated only once
+        # the expiration has actually committed.
+        expired_guard_keys = self._expired_guard_keys(cutoff)
 
         # Each affected file is either held wholesale or has its needed rows
         # replayed.  Holding the files with the most needed rows minimises the
@@ -1713,6 +1895,10 @@ class Shards:
             self._ret_next_id = max(self._ret_next_id, entry.entry_id + 1)
             for view, through in entry.dependents.items():
                 view._deps[entry] = through
+
+        # Committed: rows that were online at guarded-read time and are now
+        # expired invalidate every guard that covered them.
+        self._invalidate_guards_for_keys(expired_guard_keys)
 
         held_names = tuple(item["shard"].name for item in held_items)
         retired_names = tuple(
