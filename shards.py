@@ -1,4 +1,5 @@
 """Write sealed SQLite shards, page out fixed views, and age out old batches."""
+from collections import deque
 from contextlib import closing
 from dataclasses import dataclass, replace
 import hashlib
@@ -24,9 +25,11 @@ _MAX_RECOVERY_MEMBERS = 8
 _MAX_ACTIVE_TICKETS = 8
 _MAX_INGEST_ROWS = 100_000
 _MAX_ACTIVE_GUARDS = 32
+_MAX_MIRROR_PENDING = 1_000_000
 
 _HOLD_DIR = ".hold"
 _REPLAY_DIR = ".replay"
+_MIRROR_DIR = ".mirror"
 
 
 def _key(value):
@@ -267,6 +270,15 @@ class ReplayCapacityError(Exception):
     """The retention quotas cannot cover rows an open export still needs."""
 
 
+class MirrorBackpressure(Exception):
+    """A mirror's unacknowledged change budget would be exceeded.
+
+    The operation that raises this makes no partial change: the publication
+    watermark, expiration boundary, online route and the mirror queue all stay
+    exactly as they were.
+    """
+
+
 class RecoveryCapacityError(Exception):
     """The recovery byte budget cannot hold the required material."""
 
@@ -347,6 +359,335 @@ class _RangeGuard:
     def close(self):
         """Abandon this guard.  Idempotent; later commits raise ValueError."""
         self._end()
+
+
+@dataclass(frozen=True)
+class _MirrorChange:
+    """One queued mirror change.
+
+    Only identities, routing and progress live in memory: an ``add`` never
+    carries its text value.  ``file_id`` identifies the immutable physical file
+    the row was published in; ``value`` is streamed back from that file (or a
+    mirror-private replay of it) only while a page is being assembled.
+    """
+
+    seq: int
+    op: str
+    row_id: int
+    key: int
+    file_id: object
+
+
+class _MirrorSource:
+    """Routing entry for one immutable file an unacknowledged add was born in.
+
+    ``path`` is the current online route (or ``None`` once the file retired).
+    When the public file goes away while adds from it are still unacknowledged,
+    those rows are copied into the mirror-private replay database and
+    ``replayed`` is set, so peek never loses a queued add and maintenance is
+    free to remove the retired original immediately.
+    """
+
+    def __init__(self, file_id, path):
+        self.file_id = file_id
+        self.path = Path(path)
+        self.replayed = False
+        # Sequence numbers of still-queued adds born in this file.
+        self.pending = set()
+
+
+class Mirror:
+    """A subscription to online adds/removes inside one fixed key range."""
+
+    def __init__(self, store, start, stop, max_pending):
+        self._store = store
+        self._start = start
+        self._stop = stop
+        self._max_pending = max_pending
+        self._closed = False
+        # Append-only change queue.  Values are never retained here: adds hold
+        # only the row identity and the immutable file they were born in.
+        self._changes = deque()
+        self._by_seq = {}
+        self._next_seq = 1
+        # Everything at or below this sequence has been acknowledged.
+        self._acked = 0
+        # Greatest sequence ever handed back by a fully successful peek.
+        # ack() cannot advance past what the downstream has actually received.
+        self._peeked = 0
+        self._sources = {}
+        self._next_file_id = 1
+        self._dir = store._directory / _MIRROR_DIR
+        self._replay_path = self._dir / "replay.sqlite"
+        self._replay_db = None
+
+    # -- range and capacity -------------------------------------------------
+    def _contains(self, key):
+        return self._start <= key < self._stop
+
+    def pending_count(self):
+        """Number of changes not yet acknowledged (peeked or not)."""
+        return len(self._changes)
+
+    def _check_capacity(self, incoming):
+        if incoming and len(self._changes) + incoming > self._max_pending:
+            raise MirrorBackpressure(
+                f"mirror would hold {len(self._changes) + incoming} "
+                f"unacknowledged change(s), but max_pending="
+                f"{self._max_pending}"
+            )
+
+    # -- queueing, driven by the store's commit points ---------------------
+    def _source_for(self, path):
+        for source in self._sources.values():
+            if source.path == Path(path):
+                return source
+        file_id = self._next_file_id
+        self._next_file_id += 1
+        source = _MirrorSource(file_id, path)
+        self._sources[file_id] = source
+        return source
+
+    def _enqueue_adds(self, rows, path):
+        """Queue in-range adds for one committed publication, in row order."""
+        if self._closed or not rows:
+            return
+        source = self._source_for(path)
+        for row_id, key in rows:
+            change = _MirrorChange(
+                self._next_seq, "add", row_id, key, source.file_id
+            )
+            self._next_seq += 1
+            self._changes.append(change)
+            self._by_seq[change.seq] = change
+            source.pending.add(change.seq)
+
+    def _enqueue_removes(self, rows):
+        """Queue removes for rows an advancing expiration takes offline."""
+        if self._closed or not rows:
+            return
+        for row_id, key in rows:
+            change = _MirrorChange(
+                self._next_seq, "remove", row_id, key, None
+            )
+            self._next_seq += 1
+            self._changes.append(change)
+            self._by_seq[change.seq] = change
+
+    # -- mirror-private replay of retiring files ---------------------------
+    def _ensure_replay_db(self):
+        if self._replay_db is not None:
+            return self._replay_db
+        self._dir.mkdir(exist_ok=True)
+        db = sqlite3.connect(self._replay_path)
+        _create_records(db)
+        db.execute("CREATE INDEX replay_key ON records(key)")
+        db.commit()
+        self._replay_db = db
+        return db
+
+    def _preserve_source(self, source):
+        """Copy still-queued adds of one file into the private replay database.
+
+        Reads happen before the public route changes, so a failure leaves the
+        online operation free to abort with no half change.  This is the only
+        point a mirror causes payload bytes to be copied; files still serving
+        unacknowledged adds through their online path are never copied.
+        """
+        if source.replayed or not source.pending:
+            return
+        orders = sorted(
+            self._by_seq[seq].row_id
+            for seq in source.pending
+            if self._by_seq[seq].op == "add"
+        )
+        if not orders:
+            return
+        db = self._ensure_replay_db()
+        placeholders = ",".join("?" for _ in orders)
+        sql = (
+            "SELECT rowid, key, value FROM records WHERE rowid IN ("
+            + placeholders
+            + ") ORDER BY rowid"
+        )
+        with closing(_connect_ro(source.path)) as src:
+            rows = src.execute(sql, orders).fetchall()
+        db.executemany(_INSERT, rows)
+        db.commit()
+        source.replayed = True
+
+    def _retire_path(self, path):
+        """Mark every source backing this online path as replay-only."""
+        target = Path(path)
+        for source in self._sources.values():
+            if source.path == target:
+                self._preserve_source(source)
+                source.path = None
+
+    def _route_changed(self, name, new_path):
+        """A recovery takeover/failback moved one file's physical path."""
+        target = Path(name).name if not isinstance(name, Path) else name.name
+        for source in self._sources.values():
+            if source.path is not None and source.path.name == target:
+                source.path = Path(new_path)
+
+    # -- paging -------------------------------------------------------------
+    def peek(self, limit):
+        """Return up to ``limit`` unacknowledged changes without confirming."""
+        if self._closed:
+            raise ValueError("mirror has been closed")
+        if type(limit) is not int or not 1 <= limit <= _MAX_PAGE:
+            raise ValueError(f"limit must be an integer in 1..{_MAX_PAGE}")
+        if not self._changes:
+            return ()
+
+        chosen = []
+        for change in self._changes:
+            chosen.append(change)
+            if len(chosen) == limit:
+                break
+
+        # Group adds by physical source so every file is opened at most once
+        # per page and no unread segment is buffered: at most one page's rows
+        # are fetched per source.  A read failure on any needed payload raises
+        # before the page is returned, so a half page can never be confirmed.
+        groups = {}
+        order = []
+        for change in chosen:
+            if change.op != "add":
+                continue
+            source = self._sources[change.file_id]
+            if source.file_id not in groups:
+                groups[source.file_id] = []
+                order.append(source.file_id)
+            groups[source.file_id].append(change)
+
+        values = {}
+        for file_id in order:
+            source = self._sources[file_id]
+            wanted = groups[file_id]
+            orders = [change.row_id for change in wanted]
+            placeholders = ",".join("?" for _ in orders)
+            sql = (
+                "SELECT rowid, value FROM records WHERE rowid IN ("
+                + placeholders
+                + ") ORDER BY rowid"
+            )
+            if source.path is not None:
+                with closing(_connect_ro(source.path)) as db:
+                    rows = db.execute(sql, orders).fetchall()
+            else:
+                with closing(_connect_ro(self._replay_path)) as db:
+                    rows = db.execute(sql, orders).fetchall()
+            if len(rows) != len(orders):
+                raise sqlite3.DatabaseError(
+                    "mirror payload is missing queued row(s)"
+                )
+            for row_id, value in rows:
+                values[(file_id, row_id)] = value
+
+        page = []
+        for change in chosen:
+            if change.op == "add":
+                value = values[(change.file_id, change.row_id)]
+            else:
+                value = None
+            page.append(
+                (change.seq, change.op, change.row_id, change.key, value)
+            )
+        self._peeked = max(self._peeked, page[-1][0])
+        return tuple(page)
+
+    def ack(self, seq):
+        """Acknowledge every change through ``seq`` (inclusive)."""
+        if self._closed:
+            raise ValueError("mirror has been closed")
+        if type(seq) is not int:
+            raise ValueError("ack sequence must be an integer")
+        if seq < self._acked:
+            raise ValueError("cannot acknowledge behind the current position")
+        if seq > self._peeked:
+            raise ValueError(
+                "cannot acknowledge a sequence that has not been delivered"
+            )
+        if seq == self._acked:
+            # Retrying the current position is a side-effect-free no-op.
+            return
+        while self._changes and self._changes[0].seq <= seq:
+            change = self._changes.popleft()
+            self._by_seq.pop(change.seq, None)
+            if change.op == "add":
+                source = self._sources[change.file_id]
+                source.pending.discard(change.seq)
+                if source.replayed:
+                    # Release every payload whose add is now confirmed, even if
+                    # this source still has other unacked rows.  An immutable
+                    # online file serving other adds is never rewritten; only
+                    # the mirror-private replay medium is trimmed.
+                    self._trim_replay(source)
+                if not source.pending:
+                    self._sources.pop(source.file_id, None)
+        self._acked = seq
+
+    def _trim_replay(self, source):
+        if self._replay_db is None:
+            return
+        # Every replay row backs a still-queued add of some source, so keep
+        # exactly the union of orders the remaining sources still need.
+        orders = [
+            self._by_seq[change_seq].row_id
+            for other in self._sources.values()
+            if other is not source
+            for change_seq in other.pending
+        ]
+        # Include rows the trimmed source itself still owes: the trim must
+        # release only confirmed identities, never its surviving unacked adds.
+        orders.extend(
+            self._by_seq[change_seq].row_id
+            for change_seq in source.pending
+        )
+        if orders:
+            placeholders = ",".join("?" for _ in orders)
+            self._replay_db.execute(
+                "DELETE FROM records WHERE rowid NOT IN (" + placeholders + ")",
+                orders,
+            )
+        else:
+            self._replay_db.execute("DELETE FROM records")
+        self._replay_db.commit()
+        # Count through a separate read connection so the result reflects the
+        # committed file rather than this writer connection's snapshot.
+        with closing(_connect_ro(self._replay_path)) as check:
+            remaining = check.execute("SELECT COUNT(*) FROM records").fetchone()[0]
+        if remaining == 0:
+            self._replay_db.close()
+            self._replay_db = None
+            self._unlink_replay()
+
+    def _unlink_replay(self):
+        try:
+            self._replay_path.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            self._dir.rmdir()
+        except OSError:
+            pass
+
+    # -- teardown -----------------------------------------------------------
+    def close(self):
+        """Abandon the mirror and release everything held only for it."""
+        if self._closed:
+            return
+        self._closed = True
+        self._changes.clear()
+        self._by_seq.clear()
+        self._sources.clear()
+        if self._replay_db is not None:
+            self._replay_db.close()
+            self._replay_db = None
+        self._unlink_replay()
+        self._store._mirror = None
 
 
 @dataclass(frozen=True)
@@ -620,6 +961,11 @@ class IngestTicket:
         self._high = None
         self._last_order = None
         self._public_path = None
+        # The mirror active while rows were accepted, and the in-range row
+        # identities/keys in insertion order.  Only keys and identities are
+        # retained (no values), so publish never opens SQLite for the mirror.
+        self._mirror = None
+        self._mirror_rows = []
 
     def _ensure_db(self):
         if self._db is not None:
@@ -696,6 +1042,12 @@ class IngestTicket:
                 db.execute(_INSERT, (order, key, value))
                 added += 1
                 keys_seen.add(key)
+                mirror = self._store._mirror
+                if mirror is not None:
+                    if self._mirror is None:
+                        self._mirror = mirror
+                    if self._mirror is mirror and mirror._contains(key):
+                        self._mirror_rows.append((order, key))
 
             db.commit()
         except BaseException:
@@ -757,6 +1109,12 @@ class IngestTicket:
             raise ValueError("ingest ticket must be finished before publishing")
 
         store = self._store
+        # Mirror backpressure is an in-memory count: it happens before the
+        # directory-entry commit and opens no SQLite, reads no data page and
+        # copies no payload.  A refusal leaves the prepared ticket and queue
+        # untouched so the same ticket can be retried later.
+        if self._mirror is not None and self._mirror is store._mirror:
+            self._mirror._check_capacity(len(self._mirror_rows))
         name = store._fresh_name("part")
         target = store._directory / name
         # A directory-entry commit only: os.link creates the public name for
@@ -790,6 +1148,8 @@ class IngestTicket:
         # guards become stale.  Keys were recorded during append, so this
         # check opens no SQLite and reads no data page.
         store._invalidate_guards_for_keys(self._keys)
+        if self._mirror is not None and self._mirror is store._mirror:
+            self._mirror._enqueue_adds(self._mirror_rows, target)
         # Keep the private Path readable while the caller still holds this
         # ticket.  It is an extra hard link to the public inode and is reclaimed
         # by the ticket finalizer; the contract gives no guarantee after this
@@ -857,6 +1217,9 @@ class Shards:
         # Active range guards.  They carry no row values, connections or file
         # copies; only their exact key range and validity are tracked.
         self._guards = set()
+        # At most one active mirror subscription per instance.  None means no
+        # mirror was ever opened or the previous one has been closed.
+        self._mirror = None
 
     # -- publishing ---------------------------------------------------------
     def _fresh_name(self, kind):
@@ -906,6 +1269,10 @@ class Shards:
             staged = Path(tmp) / "part.sqlite"
             first_order = self._next_order
             staged_keys = set()
+            # In-range rows for the active mirror, kept in insertion order and
+            # carrying only identities/keys -- never their text values.
+            mirror = self._mirror
+            mirror_rows = []
             with closing(sqlite3.connect(staged)) as db, db:
                 _create_records(db)
                 for key, value in rows:
@@ -917,11 +1284,18 @@ class Shards:
                     db.execute(_INSERT, (order, key, value))
                     if self._any_guard_contains(key):
                         staged_keys.add(key)
+                    if mirror is not None and mirror._contains(key):
+                        mirror_rows.append((order, key))
                 low, high = db.execute("SELECT min(key), max(key) FROM records").fetchone()
                 db.execute("CREATE INDEX records_key ON records(key)")
             if low is None:
                 return None
             last_order = self._next_order - 1
+            # Backpressure is decided on the whole batch before any public
+            # directory entry appears, so a refusal publishes nothing and the
+            # mirror queue, watermark and route stay untouched.
+            if mirror is not None:
+                mirror._check_capacity(len(mirror_rows))
             name = self._fresh_name("part")
             target = self._directory / name
             self._publish(staged, target)
@@ -936,6 +1310,8 @@ class Shards:
             # A successful public write wins: any guard whose range contains a
             # newly online key becomes stale and can no longer activate.
             self._invalidate_guards_for_keys(staged_keys)
+            if mirror is not None:
+                mirror._enqueue_adds(mirror_rows, target)
             return target
 
     @property
@@ -968,6 +1344,37 @@ class Shards:
         self._guards.add(guard)
         return scan, guard
 
+    # -- mirror subscriptions ----------------------------------------------
+    def open_mirror(self, start, stop, *, max_pending):
+        """Open a change subscription over the fixed half-open key range."""
+        _key(start)
+        _stop(stop)
+        if start > stop:
+            raise ValueError("range is reversed")
+        if type(max_pending) is not int or not (
+            1 <= max_pending <= _MAX_MIRROR_PENDING
+        ):
+            raise ValueError(
+                "max_pending must be an integer in "
+                f"1..{_MAX_MIRROR_PENDING}"
+            )
+        # Mirrors only start from a pristine instance: nothing has ever been
+        # published and no ingest ticket is unresolved.  An aborted ticket
+        # published nothing, so it does not disqualify the instance.
+        if self._watermark != 0 or self._manifest:
+            raise ValueError(
+                "a mirror can only be opened before the first publication"
+            )
+        if self._tickets:
+            raise ValueError(
+                "a mirror cannot be opened while ingest tickets are unresolved"
+            )
+        if self._mirror is not None:
+            raise ValueError("this Shards instance already has an active mirror")
+        mirror = Mirror(self, start, stop, max_pending)
+        self._mirror = mirror
+        return mirror
+
     # -- guard invalidation on real online changes -------------------------
     def _any_guard_contains(self, key):
         return any(guard._contains(key) for guard in self._guards)
@@ -983,6 +1390,36 @@ class Shards:
         for guard in list(self._guards):
             if any(guard._contains(key) for key in keys):
                 guard._invalidate()
+
+    def _mirror_expiration_rows(self, cutoff):
+        """(row_id, key) pairs an advancing expiration removes in mirror range.
+
+        These are the exact online rows crossing the retention boundary in this
+        call, ordered by their stable publication identity.  Read before any
+        mutation; nothing is queued until the expiration actually commits.
+        """
+        mirror = self._mirror
+        if mirror is None or mirror._start >= mirror._stop:
+            return ()
+        rows = []
+        for shard in self._manifest:
+            if shard.hi <= self._boundary or shard.lo > cutoff:
+                continue
+            selected = _clip(shard.live, mirror._start, mirror._stop)
+            if not selected:
+                continue
+            fragment, parameters = _where(
+                _merge(selected), max(self._boundary, shard.floor)
+            )
+            sql = (
+                "SELECT rowid, key FROM records WHERE "
+                + fragment
+                + " AND (rowid <= ?) ORDER BY rowid"
+            )
+            with closing(_connect_ro(shard.path)) as db:
+                rows.extend(db.execute(sql, parameters + [cutoff]).fetchall())
+        rows.sort(key=lambda row: row[0])
+        return tuple(rows)
 
     def _expired_guard_keys(self, cutoff):
         """Exact keys an advancing expiration removes from the online set.
@@ -1551,6 +1988,10 @@ class Shards:
         for view in list(self._exports):
             if not view._closed:
                 view._reset_sources_to_position()
+        # Mirror payload routing follows the same physical move; no replay is
+        # needed because the recovery copy serves the identical immutable file.
+        if self._mirror is not None:
+            self._mirror._route_changed(name, path)
 
     def takeover(self, name, *, scratch_bytes):
         """Serve one armed member from its independent recovery copy."""
@@ -1785,6 +2226,17 @@ class Shards:
                            self._boundary, cold_lo, cold_hi)
                 )
 
+            # A legal compaction can never be blocked by mirror backpressure
+            # (it creates no changes), but retiring an original the mirror
+            # still owes unacknowledged adds from must not make those adds
+            # undeliverable.  Copy exactly those rows into the mirror-private
+            # replay database while every original is still readable; if this
+            # fails, the whole compaction aborts before any public entry moves.
+            mirror = self._mirror
+            if mirror is not None:
+                for index in sorted(retired):
+                    mirror._retire_path(plan[index][0].path)
+
             targets = []
             try:
                 hot_target = self._directory / hot_name
@@ -1837,6 +2289,14 @@ class Shards:
         # This is read before any mutation; guards are invalidated only once
         # the expiration has actually committed.
         expired_guard_keys = self._expired_guard_keys(cutoff)
+        # Exact in-range rows the boundary removes, for the mirror queue.  A
+        # whole call that would exceed the mirror's budget must wait rather
+        # than drop changes; the check happens before any retention work or
+        # route mutation, so a refusal leaves everything untouched.
+        mirror = self._mirror
+        mirror_removes = self._mirror_expiration_rows(cutoff)
+        if mirror is not None:
+            mirror._check_capacity(len(mirror_removes))
 
         # Each affected file is either held wholesale or has its needed rows
         # replayed.  Holding the files with the most needed rows minimises the
@@ -1870,6 +2330,14 @@ class Shards:
                     created_paths, created_dirs,
                 )
                 new_entries.append(entry)
+            # Retiring an online file while the mirror still owes adds from it
+            # must not make those adds undeliverable.  Snapshot the needed rows
+            # into the mirror-private replay database before the route drops the
+            # public file; a failure aborts the whole expiration.
+            if mirror is not None:
+                for item in plan:
+                    if item["retire"]:
+                        mirror._retire_path(item["shard"].path)
         except BaseException:
             # Preparation failed: drop every resource produced by this call so
             # the route, exports and directory are exactly as they were.
@@ -1899,6 +2367,11 @@ class Shards:
         # Committed: rows that were online at guarded-read time and are now
         # expired invalidate every guard that covered them.
         self._invalidate_guards_for_keys(expired_guard_keys)
+        # Mirror removes are published only after the boundary commits, so a
+        # row added then expired before the next peek still arrives as an add
+        # followed by its remove, using the same publication identity.
+        if mirror is not None:
+            mirror._enqueue_removes(mirror_removes)
 
         held_names = tuple(item["shard"].name for item in held_items)
         retired_names = tuple(
